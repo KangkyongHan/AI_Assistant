@@ -143,10 +143,67 @@ class AIRouter:
                         attempt + 1,
                         exc,
                     )
+                    # 429(할당량 초과)나 404(모델 미지원)는 같은 모델 재시도 없이 즉시 폴백으로 전환
+                    if any(code in str(exc) for code in ("429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND")):
+                        break
                     if attempt == 0:
                         time.sleep(1.5)
         assert last_exc is not None
         raise last_exc
+
+    def _run_ddgs_search_sync(self, query: str) -> str:
+        """Google 검색 그라운딩 제한 시 DuckDuckGo(ddgs)로 검색 후 Gemini로 요약합니다."""
+        from ddgs import DDGS
+
+        ddgs = DDGS()
+        results = list(ddgs.text(query, region="kr-kr", max_results=5) or [])
+        if not results:
+            results = list(ddgs.text(query, region="wt-wt", max_results=5) or [])
+        if not results:
+            return "🔍 **[웹 검색 요약]**\n검색 결과를 찾지 못했습니다. 다른 키워드로 다시 질문해 주세요."
+
+        snippets = []
+        sources = []
+        for idx, item in enumerate(results[:5], start=1):
+            title = (item.get("title") or "제목 없음").strip()
+            href = (item.get("href") or "").strip()
+            body = (item.get("body") or "").strip()
+            snippets.append(f"[{idx}] {title}\n{body}\nURL: {href}")
+            if href:
+                sources.append(f"[{title}]({href})")
+
+        now_kst = datetime.now(KST).strftime("%Y-%m-%d %H:%M (%A)")
+        summary_prompt = (
+            f"질문: {query}\n\n"
+            "[웹 검색 결과]\n" + "\n\n".join(snippets)
+        )
+        summary_config = types.GenerateContentConfig(
+            system_instruction=(
+                f"현재 한국 시각(KST): {now_kst}\n"
+                "제공된 웹 검색 결과만을 바탕으로 한국어로 정확하고 간결하게 요약하세요. "
+                "핵심 포인트를 3~5개 불릿으로 정리하고, 검색 결과에 없는 내용은 추측하지 마세요."
+            ),
+            temperature=0.2,
+        )
+        try:
+            response, _ = self._generate_with_fallback(
+                self.settings.gemini_flash_model,
+                summary_prompt,
+                summary_config,
+            )
+            text = (response.text or "").strip()
+        except Exception as exc:
+            logger.warning("ddgs 검색 결과 AI 요약 실패, 원문 요약으로 대체: %s", exc)
+            text = "\n".join(
+                f"- **{(r.get('title') or '').strip()}**: {(r.get('body') or '').strip()}"
+                for r in results[:5]
+            )
+
+        if not text:
+            text = "검색 결과를 요약하지 못했습니다."
+        if sources:
+            text += "\n\n**참고 출처:**\n" + "\n".join(f"- {s}" for s in sources[:5])
+        return f"🔍 **[웹 검색 요약 · DuckDuckGo]**\n{text}"
 
     def _run_web_search_sync(self, query: str) -> str:
         assert self.client is not None
@@ -172,8 +229,12 @@ class AIRouter:
                 text += "\n\n**참고 출처:**\n" + "\n".join(f"- {s}" for s in sources[:5])
             return f"🔍 **[웹 검색 요약]**\n{text}"
         except Exception as exc:
-            logger.exception("웹 검색 호출 오류: %s", exc)
-            return _format_user_error(exc, "웹 검색 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.")
+            logger.warning("Google 검색 그라운딩 실패, DuckDuckGo(ddgs)로 폴백합니다: %s", exc)
+            try:
+                return self._run_ddgs_search_sync(query)
+            except Exception as ddgs_exc:
+                logger.exception("웹 검색 폴백(ddgs) 호출 오류: %s", ddgs_exc)
+                return _format_user_error(exc, "웹 검색 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.")
 
     def _run_pro_sync(self, topic: str, context: str = "") -> str:
         assert self.client is not None
