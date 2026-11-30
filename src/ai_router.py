@@ -1,0 +1,260 @@
+"""Gemini API 멀티 모델 라우터 (M4: 메모·할 일·리마인드 + 웹 검색 + Flash/Pro 분기 + 로컬 프로젝트 조회)."""
+
+import asyncio
+import logging
+from datetime import datetime
+
+from google import genai
+from google.genai import types
+
+from src.config import Settings
+from src.project_reader import ProjectReader
+from src.storage import KST, Storage
+
+logger = logging.getLogger("personal_ai_assistant.ai_router")
+
+
+class AIRouter:
+    def __init__(
+        self,
+        settings: Settings,
+        storage: Storage,
+        project_reader: ProjectReader,
+    ) -> None:
+        self.settings = settings
+        self.storage = storage
+        self.project_reader = project_reader
+        self.client = (
+            genai.Client(api_key=settings.gemini_api_key)
+            if settings.gemini_api_key
+            else None
+        )
+
+    def _require_client_msg(self) -> str | None:
+        if not self.client:
+            return (
+                "GEMINI_API_KEY가 아직 `.env`에 설정되지 않았습니다. "
+                "키를 입력한 뒤 봇을 다시 실행해 주세요."
+            )
+        return None
+
+    async def handle_message(self, user_text: str, channel_id: int) -> str:
+        """자연어 메시지를 Flash 오케스트레이터로 처리하고 필요 시 웹 검색/Pro/프로젝트 조회로 분기합니다."""
+        err = self._require_client_msg()
+        if err:
+            return err
+        return await asyncio.to_thread(self._orchestrate_sync, user_text, channel_id)
+
+    async def search_web_direct(self, query: str) -> str:
+        """!search 명령어용: 웹 검색 그라운딩으로 최신 정보를 요약합니다."""
+        err = self._require_client_msg()
+        if err:
+            return err
+        return await asyncio.to_thread(self._run_web_search_sync, query)
+
+    async def ask_pro_direct(self, prompt: str) -> str:
+        """!pro 명령어용: 상위 Pro 모델에 직접 심층 분석을 요청합니다."""
+        err = self._require_client_msg()
+        if err:
+            return err
+        return await asyncio.to_thread(self._run_pro_sync, prompt, "")
+
+    def _run_web_search_sync(self, query: str) -> str:
+        assert self.client is not None
+        now_kst = datetime.now(KST).strftime("%Y-%m-%d %H:%M (%A)")
+        config = types.GenerateContentConfig(
+            system_instruction=(
+                f"현재 한국 시각(KST): {now_kst}\n"
+                "Google 검색 결과를 바탕으로 정확하고 최신의 정보를 한국어로 간결하게 요약하세요. "
+                "핵심 포인트를 3~5개 불릿으로 정리하세요."
+            ),
+            tools=[types.Tool(google_search=types.GoogleSearch())],
+            temperature=0.2,
+        )
+        try:
+            response = self.client.models.generate_content(
+                model=self.settings.gemini_flash_model,
+                contents=query,
+                config=config,
+            )
+            text = (response.text or "검색 결과를 요약하지 못했습니다.").strip()
+            sources = self._extract_sources(response)
+            if sources:
+                text += "\n\n**참고 출처:**\n" + "\n".join(f"- {s}" for s in sources[:5])
+            return f"🔍 **[웹 검색 요약]**\n{text}"
+        except Exception as exc:
+            logger.exception("웹 검색 호출 오류: %s", exc)
+            return "웹 검색 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."
+
+    def _run_pro_sync(self, topic: str, context: str = "") -> str:
+        assert self.client is not None
+        full_prompt = topic if not context else f"{topic}\n\n[참고 컨텍스트]\n{context}"
+        config = types.GenerateContentConfig(
+            system_instruction=(
+                "당신은 깊이 있는 설계, 비교 분석, 아이디어 구체화를 담당하는 상위 전문가 모델입니다. "
+                "한국어로 구조화되고 실행 가능한 답변을 제공하세요."
+            ),
+            temperature=0.4,
+        )
+        try:
+            response = self.client.models.generate_content(
+                model=self.settings.gemini_pro_model,
+                contents=full_prompt,
+                config=config,
+            )
+            text = (response.text or "심층 분석 응답을 생성하지 못했습니다.").strip()
+            return f"🧠 **[심층 분석 · {self.settings.gemini_pro_model}]**\n{text}"
+        except Exception as exc:
+            logger.exception("Pro 모델 호출 오류: %s", exc)
+            return "상위 모델 호출 중 오류가 발생했습니다. 모델명 또는 API 할당량을 확인해 주세요."
+
+    @staticmethod
+    def _extract_sources(response: object) -> list[str]:
+        sources: list[str] = []
+        try:
+            candidates = getattr(response, "candidates", None) or []
+            if not candidates:
+                return sources
+            metadata = getattr(candidates[0], "grounding_metadata", None)
+            chunks = getattr(metadata, "grounding_chunks", None) or []
+            seen: set[str] = set()
+            for chunk in chunks:
+                web = getattr(chunk, "web", None)
+                uri = getattr(web, "uri", None) if web else None
+                title = getattr(web, "title", None) if web else None
+                if uri and uri not in seen:
+                    seen.add(uri)
+                    label = title or uri
+                    sources.append(f"[{label}]({uri})")
+        except Exception:
+            pass
+        return sources
+
+    def _orchestrate_sync(self, user_text: str, channel_id: int) -> str:
+        assert self.client is not None
+        now_kst = datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S (%A)")
+        target_channel = self.settings.reminder_channel_id or channel_id
+
+        # --- 1) 개인 비서 도구 (메모 · 할 일 · 리마인드) ---
+        def add_note(content: str) -> str:
+            """일상 메모나 아이디어를 저장합니다."""
+            note_id = self.storage.add_note(content)
+            return f"메모 저장 완료 (ID: #{note_id})"
+
+        def list_notes(limit: int = 10) -> str:
+            """최근 저장된 메모 목록을 조회합니다."""
+            notes = self.storage.list_notes(limit=limit)
+            if not notes:
+                return "저장된 메모가 없습니다."
+            return "\n".join(
+                f"#{n['id']} [{n['created_at']}] {n['content']}" for n in notes
+            )
+
+        def add_todo(title: str, due_at: str = "") -> str:
+            """새 할 일(To-do)을 추가합니다. due_at은 선택 사항(YYYY-MM-DD HH:MM 형식)."""
+            todo_id = self.storage.add_todo(title, due_at)
+            return f"할 일 추가 완료 (ID: #{todo_id})"
+
+        def list_todos(include_done: bool = False) -> str:
+            """할 일 목록을 조회합니다."""
+            todos = self.storage.list_todos(include_done=include_done)
+            if not todos:
+                return "남아 있는 할 일이 없습니다."
+            lines = []
+            for t in todos:
+                mark = "✅" if t["is_done"] else "⬜"
+                due = f" (기한: {t['due_at']})" if t["due_at"] else ""
+                lines.append(f"{mark} #{t['id']} {t['title']}{due}")
+            return "\n".join(lines)
+
+        def complete_todo(todo_id: int) -> str:
+            """지정한 번호(ID)의 할 일을 완료 처리합니다."""
+            ok = self.storage.complete_todo(todo_id)
+            return (
+                f"할 일 #{todo_id} 완료 처리됨"
+                if ok
+                else f"미완료 상태의 할 일 #{todo_id}을(를) 찾지 못했습니다."
+            )
+
+        def schedule_reminder(message: str, remind_at: str) -> str:
+            """지정한 한국 시각(YYYY-MM-DD HH:MM:SS 형식)에 디스코드 리마인드 알림을 예약합니다."""
+            try:
+                normalized = self.storage.normalize_remind_at(remind_at)
+                rem_id = self.storage.add_reminder(message, normalized, target_channel)
+                return f"리마인드 예약 완료 (ID: #{rem_id}, 시각: {normalized})"
+            except ValueError as exc:
+                return str(exc)
+
+        def list_reminders() -> str:
+            """아직 발송되지 않은 예약 리마인드 목록을 조회합니다."""
+            rems = self.storage.list_pending_reminders()
+            if not rems:
+                return "예약된 리마인드 알림이 없습니다."
+            return "\n".join(
+                f"⏰ #{r['id']} [{r['remind_at']}] {r['message']}" for r in rems
+            )
+
+        # --- 2) 멀티 모델 위임 도구 (웹 검색 / 상위 Pro 분석) ---
+        def web_search_and_summarize(query: str) -> str:
+            """최신 뉴스, 날씨, 실시간 정보, 외부 자료 조사가 필요할 때 Google 웹 검색으로 요약합니다."""
+            return self._run_web_search_sync(query)
+
+        def deep_analyze_with_pro(topic: str, context: str = "") -> str:
+            """복잡한 기획, 아키텍처 설계, 깊은 비교 분석, 장문 아이디어 구체화가 필요할 때 상위 Pro 모델에 위임합니다."""
+            return self._run_pro_sync(topic, context)
+
+        # --- 3) 로컬 프로젝트 읽기 전용 조회 도구 ---
+        def list_local_projects() -> str:
+            """현재 연결된 로컬 개발 프로젝트 목록을 조회합니다."""
+            return self.project_reader.list_projects()
+
+        def inspect_local_project(project_name: str) -> str:
+            """등록된 로컬 프로젝트의 최근 수정 파일과 GEMINI.md/피드백 문서를 읽기 전용으로 요약합니다."""
+            return self.project_reader.get_project_summary(project_name)
+
+        def read_local_project_file(project_name: str, relative_path: str) -> str:
+            """등록된 로컬 프로젝트 내부의 특정 텍스트/코드 파일을 읽기 전용으로 확인합니다."""
+            return self.project_reader.read_project_file(project_name, relative_path)
+
+        system_instruction = (
+            "당신은 사용자의 PC와 모바일 디스코드에서 동작하는 개인 AI 비서 오케스트레이터입니다.\n"
+            f"현재 한국 시각(KST): {now_kst}\n"
+            "역할 및 라우팅 규칙:\n"
+            "1. 항상 한국어로 간결하고 명확하게 답변하세요.\n"
+            "2. 메모/할 일/리마인드 요청은 반드시 해당 도구를 호출해 실제 DB에 반영하세요.\n"
+            "   - 상대 시각('내일 오전 9시', '30분 뒤' 등)은 현재 한국 시각(KST) 기준 'YYYY-MM-DD HH:MM:SS'로 변환하세요.\n"
+            "3. 최신 뉴스, 외부 사실 확인, 자료 조사가 필요하면 반드시 web_search_and_summarize 도구를 호출하세요.\n"
+            "4. 내 개발 프로젝트(madi, couple drive 등)의 상태·피드백·파일을 물어보면 list_local_projects / inspect_local_project / read_local_project_file을 사용하세요.\n"
+            "5. 복잡한 설계, 심층 비교, 깊은 아이디어 정리가 필요하면 deep_analyze_with_pro 도구에 위임하세요.\n"
+            "6. 간단한 일상 대화나 짧은 질문은 상위 모델을 부르지 말고 직접 빠르게 답하세요."
+        )
+
+        config = types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            tools=[
+                add_note,
+                list_notes,
+                add_todo,
+                list_todos,
+                complete_todo,
+                schedule_reminder,
+                list_reminders,
+                web_search_and_summarize,
+                deep_analyze_with_pro,
+                list_local_projects,
+                inspect_local_project,
+                read_local_project_file,
+            ],
+            temperature=0.3,
+        )
+
+        try:
+            response = self.client.models.generate_content(
+                model=self.settings.gemini_flash_model,
+                contents=user_text,
+                config=config,
+            )
+            return (response.text or "응답을 생성하지 못했습니다.").strip()
+        except Exception as exc:
+            logger.exception("Gemini 오케스트레이터 호출 오류: %s", exc)
+            return "AI 응답 생성 중 오류가 발생했습니다. API 키와 네트워크 상태를 확인해 주세요."
