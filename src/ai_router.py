@@ -55,27 +55,49 @@ class AIRouter:
         err = self._require_client_msg()
         if err:
             return err
-        return await asyncio.to_thread(self._orchestrate_sync, user_text, channel_id)
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(self._orchestrate_sync, user_text, channel_id),
+                timeout=45.0,
+            )
+        except TimeoutError:
+            logger.error("오케스트레이터 응답 시간 초과 (45초)")
+            return "AI 응답이 45초를 초과하여 중단되었습니다. 잠시 후 다시 시도해 주세요."
 
     async def search_web_direct(self, query: str) -> str:
         """!search 명령어용: 웹 검색 그라운딩으로 최신 정보를 요약합니다."""
         err = self._require_client_msg()
         if err:
             return err
-        return await asyncio.to_thread(self._run_web_search_sync, query)
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(self._run_web_search_sync, query),
+                timeout=45.0,
+            )
+        except TimeoutError:
+            logger.error("웹 검색 응답 시간 초과 (45초)")
+            return "웹 검색 응답이 지연되어 중단되었습니다. 잠시 후 다시 시도해 주세요."
 
     async def ask_pro_direct(self, prompt: str) -> str:
         """!pro 명령어용: 상위 Pro 모델에 직접 심층 분석을 요청합니다."""
         err = self._require_client_msg()
         if err:
             return err
-        return await asyncio.to_thread(self._run_pro_sync, prompt, "")
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(self._run_pro_sync, prompt, ""),
+                timeout=60.0,
+            )
+        except TimeoutError:
+            logger.error("Pro 모델 응답 시간 초과 (60초)")
+            return "심층 분석 응답이 지연되어 중단되었습니다. 잠시 후 다시 시도해 주세요."
 
     def _generate_with_fallback(
         self,
         primary_model: str,
         contents: str,
         config: types.GenerateContentConfig,
+        use_chat: bool = False,
     ) -> tuple[object, str]:
         """일시적 과부하(503/429) 시 재시도 및 경량 모델(gemini-3.5-flash-lite)로 자동 폴백합니다."""
         assert self.client is not None
@@ -87,13 +109,18 @@ class AIRouter:
         for idx, model_name in enumerate(candidates):
             for attempt in range(2):
                 try:
-                    response = self.client.models.generate_content(
-                        model=model_name,
-                        contents=contents,
-                        config=config,
-                    )
-                    if idx > 0:
-                        logger.info("폴백 모델(%s)로 정상 응답 생성됨", model_name)
+                    t0 = time.monotonic()
+                    if use_chat:
+                        chat = self.client.chats.create(model=model_name, config=config)
+                        response = chat.send_message(contents)
+                    else:
+                        response = self.client.models.generate_content(
+                            model=model_name,
+                            contents=contents,
+                            config=config,
+                        )
+                    elapsed = time.monotonic() - t0
+                    logger.info("Gemini 응답 완료 (model=%s, %.2fs)", model_name, elapsed)
                     return response, model_name
                 except Exception as exc:
                     last_exc = exc
@@ -308,6 +335,7 @@ class AIRouter:
                 self.settings.gemini_flash_model,
                 user_text,
                 config,
+                use_chat=True,
             )
             return (response.text or "응답을 생성하지 못했습니다.").strip()
         except Exception as exc:
