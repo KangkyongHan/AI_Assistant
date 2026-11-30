@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from datetime import datetime
 
 from google import genai
@@ -12,6 +13,17 @@ from src.project_reader import ProjectReader
 from src.storage import KST, Storage
 
 logger = logging.getLogger("personal_ai_assistant.ai_router")
+
+FALLBACK_FLASH_MODEL = "gemini-3.5-flash-lite"
+
+
+def _is_transient_error(exc: Exception) -> bool:
+    """503(과부하), 429(할당량), 404(모델 미지원) 등 폴백/재시도 대상 오류인지 판별합니다."""
+    msg = str(exc)
+    return any(
+        code in msg
+        for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND")
+    )
 
 
 class AIRouter:
@@ -59,6 +71,45 @@ class AIRouter:
             return err
         return await asyncio.to_thread(self._run_pro_sync, prompt, "")
 
+    def _generate_with_fallback(
+        self,
+        primary_model: str,
+        contents: str,
+        config: types.GenerateContentConfig,
+    ) -> tuple[object, str]:
+        """일시적 과부하(503/429) 시 재시도 및 경량 모델(gemini-3.5-flash-lite)로 자동 폴백합니다."""
+        assert self.client is not None
+        candidates = [primary_model]
+        if FALLBACK_FLASH_MODEL not in candidates:
+            candidates.append(FALLBACK_FLASH_MODEL)
+
+        last_exc: Exception | None = None
+        for idx, model_name in enumerate(candidates):
+            for attempt in range(2):
+                try:
+                    response = self.client.models.generate_content(
+                        model=model_name,
+                        contents=contents,
+                        config=config,
+                    )
+                    if idx > 0:
+                        logger.info("폴백 모델(%s)로 정상 응답 생성됨", model_name)
+                    return response, model_name
+                except Exception as exc:
+                    last_exc = exc
+                    if not _is_transient_error(exc):
+                        raise
+                    logger.warning(
+                        "모델 %s 호출 일시 오류 (시도 %d/2): %s",
+                        model_name,
+                        attempt + 1,
+                        exc,
+                    )
+                    if attempt == 0:
+                        time.sleep(1.5)
+        assert last_exc is not None
+        raise last_exc
+
     def _run_web_search_sync(self, query: str) -> str:
         assert self.client is not None
         now_kst = datetime.now(KST).strftime("%Y-%m-%d %H:%M (%A)")
@@ -72,10 +123,10 @@ class AIRouter:
             temperature=0.2,
         )
         try:
-            response = self.client.models.generate_content(
-                model=self.settings.gemini_flash_model,
-                contents=query,
-                config=config,
+            response, _ = self._generate_with_fallback(
+                self.settings.gemini_flash_model,
+                query,
+                config,
             )
             text = (response.text or "검색 결과를 요약하지 못했습니다.").strip()
             sources = self._extract_sources(response)
@@ -84,6 +135,8 @@ class AIRouter:
             return f"🔍 **[웹 검색 요약]**\n{text}"
         except Exception as exc:
             logger.exception("웹 검색 호출 오류: %s", exc)
+            if _is_transient_error(exc):
+                return "현재 Gemini 서버 요청이 몰려 웹 검색이 일시적으로 지연되고 있습니다. 잠시 후 다시 시도해 주세요."
             return "웹 검색 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."
 
     def _run_pro_sync(self, topic: str, context: str = "") -> str:
@@ -97,15 +150,17 @@ class AIRouter:
             temperature=0.4,
         )
         try:
-            response = self.client.models.generate_content(
-                model=self.settings.gemini_pro_model,
-                contents=full_prompt,
-                config=config,
+            response, used_model = self._generate_with_fallback(
+                self.settings.gemini_pro_model,
+                full_prompt,
+                config,
             )
             text = (response.text or "심층 분석 응답을 생성하지 못했습니다.").strip()
-            return f"🧠 **[심층 분석 · {self.settings.gemini_pro_model}]**\n{text}"
+            return f"🧠 **[심층 분석 · {used_model}]**\n{text}"
         except Exception as exc:
             logger.exception("Pro 모델 호출 오류: %s", exc)
+            if _is_transient_error(exc):
+                return "현재 Gemini 서버 요청이 몰려 심층 분석이 일시적으로 지연되고 있습니다. 잠시 후 다시 시도해 주세요."
             return "상위 모델 호출 중 오류가 발생했습니다. 모델명 또는 API 할당량을 확인해 주세요."
 
     @staticmethod
@@ -249,12 +304,14 @@ class AIRouter:
         )
 
         try:
-            response = self.client.models.generate_content(
-                model=self.settings.gemini_flash_model,
-                contents=user_text,
-                config=config,
+            response, _ = self._generate_with_fallback(
+                self.settings.gemini_flash_model,
+                user_text,
+                config,
             )
             return (response.text or "응답을 생성하지 못했습니다.").strip()
         except Exception as exc:
             logger.exception("Gemini 오케스트레이터 호출 오류: %s", exc)
+            if _is_transient_error(exc):
+                return "현재 Gemini 서버 요청이 몰려 응답이 지연되고 있습니다. 잠시 후 다시 시도해 주세요."
             return "AI 응답 생성 중 오류가 발생했습니다. API 키와 네트워크 상태를 확인해 주세요."
