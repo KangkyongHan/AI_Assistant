@@ -26,6 +26,17 @@ def _is_transient_error(exc: Exception) -> bool:
     )
 
 
+def _format_user_error(exc: Exception, default_msg: str) -> str:
+    msg = str(exc)
+    if "404" in msg or "NOT_FOUND" in msg:
+        return "설정된 Gemini 모델명을 찾을 수 없습니다(404). `GEMINI_FLASH_MODEL` / `GEMINI_PRO_MODEL`을 확인해 주세요."
+    if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
+        return "Gemini API 요청 할당량을 초과했습니다(429). 잠시 후 다시 시도해 주세요."
+    if "503" in msg or "UNAVAILABLE" in msg:
+        return "현재 Gemini 서버 요청이 몰려 응답이 지연되고 있습니다(503). 잠시 후 다시 시도해 주세요."
+    return default_msg
+
+
 class AIRouter:
     def __init__(
         self,
@@ -162,9 +173,7 @@ class AIRouter:
             return f"🔍 **[웹 검색 요약]**\n{text}"
         except Exception as exc:
             logger.exception("웹 검색 호출 오류: %s", exc)
-            if _is_transient_error(exc):
-                return "현재 Gemini 서버 요청이 몰려 웹 검색이 일시적으로 지연되고 있습니다. 잠시 후 다시 시도해 주세요."
-            return "웹 검색 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."
+            return _format_user_error(exc, "웹 검색 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.")
 
     def _run_pro_sync(self, topic: str, context: str = "") -> str:
         assert self.client is not None
@@ -186,9 +195,7 @@ class AIRouter:
             return f"🧠 **[심층 분석 · {used_model}]**\n{text}"
         except Exception as exc:
             logger.exception("Pro 모델 호출 오류: %s", exc)
-            if _is_transient_error(exc):
-                return "현재 Gemini 서버 요청이 몰려 심층 분석이 일시적으로 지연되고 있습니다. 잠시 후 다시 시도해 주세요."
-            return "상위 모델 호출 중 오류가 발생했습니다. 모델명 또는 API 할당량을 확인해 주세요."
+            return _format_user_error(exc, "상위 모델 호출 중 오류가 발생했습니다. 모델명 또는 API 할당량을 확인해 주세요.")
 
     @staticmethod
     def _extract_sources(response: object) -> list[str]:
@@ -340,6 +347,4 @@ class AIRouter:
             return (response.text or "응답을 생성하지 못했습니다.").strip()
         except Exception as exc:
             logger.exception("Gemini 오케스트레이터 호출 오류: %s", exc)
-            if _is_transient_error(exc):
-                return "현재 Gemini 서버 요청이 몰려 응답이 지연되고 있습니다. 잠시 후 다시 시도해 주세요."
-            return "AI 응답 생성 중 오류가 발생했습니다. API 키와 네트워크 상태를 확인해 주세요."
+            return _format_user_error(exc, "AI 응답 생성 중 오류가 발생했습니다. API 키와 네트워크 상태를 확인해 주세요.")
